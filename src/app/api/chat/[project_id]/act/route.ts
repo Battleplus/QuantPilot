@@ -40,6 +40,11 @@ import {
   updateQuantGenerationStep,
 } from '@/lib/quant/generation-state';
 import { finishQuantGenerationQueueItem, runQuantGenerationQueued } from '@/lib/quant/generation-queue';
+import {
+  parseAndPlanTravel,
+  replanTravelRoute,
+  type TravelPlanningRequest,
+} from '@/lib/travel/planner';
 
 interface RouteContext {
   params: Promise<{ project_id: string }>;
@@ -86,6 +91,90 @@ function coerceString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+const TRAVEL_CAPABILITY_IDS = new Set([
+  'culture_route',
+  'mixed_food_route',
+  'family_low_queue',
+  'budget_route',
+  'efficient_route',
+  'replan_compare',
+]);
+
+function isTravelCapabilityId(value?: string | null): boolean {
+  return Boolean(value && TRAVEL_CAPABILITY_IDS.has(value));
+}
+
+function resolveTravelCapabilityId(value?: string | null): string {
+  return isTravelCapabilityId(value) ? (value as string) : 'mixed_food_route';
+}
+
+function normalizeTravelInstructionForIntent(value: string): string {
+  return value
+    .trim()
+    .replace(/^[/／\\]+\s*/, '')
+    .replace(/^(travel|route|replan|plan)\s*[:：]\s*/i, '')
+    .trim();
+}
+
+function isTravelAdjustmentText(value: string): boolean {
+  const normalized = normalizeTravelInstructionForIntent(value);
+  return /(预算降到|重新规划|保留|不去|别去|不要去|去掉|不要|排除|避开|取消|删除|替换|换一个|换成|改成|调整|仍然|控制在|以内)/.test(normalized);
+}
+
+function normalizeTravelName(value: unknown): string {
+  return String(value || '')
+    .replace(/[（）()]/g, '')
+    .replace(/\s+/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+function extractExcludedPlaceName(value: string): string | null {
+  const normalized = normalizeTravelInstructionForIntent(value);
+  const match = normalized.match(/(?:不去|别去|不要去?|去掉|排除|避开|取消|删除)([^，,。；;]+)/);
+  if (!match?.[1]) return null;
+  const candidate = match[1]
+    .replace(/^(这个|那个|这里|那里|它|他|她)/, '')
+    .replace(/^(地方|地点|景点|餐厅|饭店|点位|这个地方|那个地方|这个景点|那个景点)/, '')
+    .replace(/^(了|吧|呀|啊|呢)/, '')
+    .trim();
+  return candidate.length > 0 ? candidate : null;
+}
+
+function buildTravelClarification(params: {
+  text: string;
+  existingItinerary: Record<string, any> | null;
+}): { message: string; reason: string } | null {
+  const normalizedText = normalizeTravelInstructionForIntent(params.text);
+  if (!/(不去|别去|不要|去掉|排除|避开|取消|删除)/.test(normalizedText)) return null;
+  const excluded = extractExcludedPlaceName(normalizedText);
+  const proposal = Array.isArray(params.existingItinerary?.planning_response?.proposals)
+    ? params.existingItinerary?.planning_response?.proposals?.[0]
+    : null;
+  const currentNames: string[] = Array.isArray(proposal?.ordered_poi_names)
+    ? proposal.ordered_poi_names.map(String)
+    : [];
+
+  if (!excluded) {
+    return {
+      reason: 'missing_excluded_place',
+      message: [
+        '意图澄清 Agent：我识别到你想排除某个地点，但还缺少具体地点名称。',
+        '',
+        currentNames.length
+          ? `当前路线包含：${currentNames.join('、')}`
+          : '当前还没有可参考的路线地点。',
+        '',
+        '请补充一句，例如：',
+        '- 不去正阳门箭楼，换一个附近文化点',
+        '- 去掉瑞幸咖啡，换成适合午餐的餐厅',
+      ].join('\n'),
+    };
+  }
+
+  return null;
+}
+
 const PROJECTS_DIR = process.env.PROJECTS_DIR || './data/projects';
 const PROJECTS_DIR_ABSOLUTE = path.isAbsolute(PROJECTS_DIR)
   ? PROJECTS_DIR
@@ -113,6 +202,119 @@ function resolveProjectRoot(projectId: string, repoPath?: string | null): string
     return path.isAbsolute(repoPath) ? repoPath : path.resolve(/*turbopackIgnore: true*/ process.cwd(), repoPath);
   }
   return path.join(PROJECTS_DIR_ABSOLUTE, projectId);
+}
+
+function buildTravelAssistantMessage(result: Record<string, any>): string {
+  const planning = result.planning_response || {};
+  const proposals = Array.isArray(planning.proposals) ? planning.proposals.slice(0, 3) : [];
+  const lines = [
+    '# Beijing travel itinerary generated',
+    '',
+    `Area: ${planning.resolved_area || result.parsed_request?.area || 'Beijing'}`,
+    '',
+  ];
+
+  proposals.forEach((proposal: Record<string, any>, index: number) => {
+    const names = Array.isArray(proposal.ordered_poi_names)
+      ? proposal.ordered_poi_names.join(' -> ')
+      : 'No POI candidates';
+    const risks = Array.isArray(proposal.risks) && proposal.risks.length > 0
+      ? proposal.risks.slice(0, 2).join('; ')
+      : 'No hard constraint risk found';
+    lines.push(
+      `## Option ${index + 1}: ${proposal.display_title || proposal.title || proposal.strategy || 'Route option'}`,
+      `- Estimated duration: ${proposal.total_route_duration_min ?? '-'} min`,
+      `- Estimated budget: ${proposal.total_budget_estimate ?? '-'} CNY`,
+      `- Estimated transfer/walk: ${proposal.total_transfer_minutes ?? '-'} min, ${proposal.total_walking_distance_m ?? '-'} m`,
+      `- Route: ${names}`,
+      `- Risks: ${risks}`,
+      '',
+    );
+  });
+
+  lines.push(
+    'Artifacts written: data_file/final/itinerary-data.json, evidence/sources.json, evidence/data_quality.json, .travelpilot/run_plan.json.',
+    'Queue, distance, and transfer time are estimated from local static POI/UGC data, not realtime navigation.',
+  );
+  return lines.join('\n');
+}
+
+async function writeTravelPlanArtifacts(params: {
+  projectPath: string;
+  requestId: string;
+  capabilityId: string;
+  instruction: string;
+  result: Record<string, any>;
+}): Promise<void> {
+  const travelDir = path.join(params.projectPath, '.travelpilot');
+  const finalDir = path.join(params.projectPath, 'data_file', 'final');
+  const evidenceDir = path.join(params.projectPath, 'evidence');
+  await fs.mkdir(travelDir, { recursive: true });
+  await fs.mkdir(finalDir, { recursive: true });
+  await fs.mkdir(evidenceDir, { recursive: true });
+
+  const now = new Date().toISOString();
+  const runPlan = {
+    schemaVersion: 1,
+    product: 'beijing-travel-agent',
+    requestId: params.requestId,
+    capabilityId: params.capabilityId,
+    status: 'completed',
+    createdAt: now,
+    updatedAt: now,
+    instruction: params.instruction,
+    artifactPaths: {
+      itinerary: 'data_file/final/itinerary-data.json',
+      sources: 'evidence/sources.json',
+      dataQuality: 'evidence/data_quality.json',
+    },
+  };
+
+  const planning = params.result.planning_response || {};
+  const dataQuality = {
+    generatedAt: now,
+    dataSource: '../repo/data/processed',
+    realtimeData: false,
+    limitations: [
+      'No realtime map, realtime queue, or external review API is used.',
+      'Distance and transfer time are estimated from local static data.',
+    ],
+    proposalCount: Array.isArray(planning.proposals) ? planning.proposals.length : 0,
+    generationMetrics: planning.generation_metrics || null,
+  };
+
+  const sources = {
+    generatedAt: now,
+    dataSource: '../repo/data/processed',
+    evidence: planning.evidence || params.result.evidence || [],
+    dataFiles: [
+      'beijing_planner_entities.json',
+      'beijing_mixed_category_pois.json',
+      'beijing_culture_pois.json',
+      'beijing_poi_feature_aggregates.json',
+      'beijing_review_records.json',
+    ],
+  };
+
+  await fs.writeFile(path.join(travelDir, 'run_plan.json'), `${JSON.stringify(runPlan, null, 2)}\n`, 'utf8');
+  await fs.writeFile(path.join(finalDir, 'itinerary-data.json'), `${JSON.stringify(params.result, null, 2)}\n`, 'utf8');
+  await fs.writeFile(path.join(evidenceDir, 'sources.json'), `${JSON.stringify(sources, null, 2)}\n`, 'utf8');
+  await fs.writeFile(path.join(evidenceDir, 'data_quality.json'), `${JSON.stringify(dataQuality, null, 2)}\n`, 'utf8');
+}
+
+async function readExistingTravelItinerary(projectPath: string): Promise<Record<string, any> | null> {
+  const itineraryPath = path.join(projectPath, 'data_file', 'final', 'itinerary-data.json');
+  try {
+    const raw = await fs.readFile(itineraryPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') {
+      console.warn('[API] Failed to read existing travel itinerary:', error);
+    }
+    return null;
+  }
 }
 
 function runValidationAfterExecution(params: {
@@ -885,6 +1087,293 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       coerceString((body as Record<string, unknown>).capabilityId) ??
       coerceString(legacyBody['capability_id']);
 
+    const isInitialPrompt =
+      body.isInitialPrompt === true ||
+      legacyBody['is_initial_prompt'] === true ||
+      legacyBody['is_initial_prompt'] === 'true';
+
+    const travelCapabilityId =
+      coerceString((body as Record<string, unknown>).travelCapabilityId) ??
+      (isTravelCapabilityId(quantCapabilityId) ? quantCapabilityId : null);
+
+    const selectedTravelCapabilityId = resolveTravelCapabilityId(travelCapabilityId);
+    const existingItineraryForRequest = await readExistingTravelItinerary(projectPath);
+    const shouldReplanTravel =
+      !isInitialPrompt || (Boolean(existingItineraryForRequest) && isTravelAdjustmentText(displayInstruction || finalInstruction));
+    const travelClarification = shouldReplanTravel
+      ? buildTravelClarification({
+          text: displayInstruction || finalInstruction,
+          existingItinerary: existingItineraryForRequest,
+        })
+      : null;
+
+    if (travelClarification) {
+      let userMessageId: string | null = null;
+      let assistantMessageId: string | null = null;
+      try {
+        const userMessage = await createMessage({
+          projectId: project_id,
+          role: 'user',
+          messageType: 'chat',
+          content: displayInstruction || finalInstruction,
+          conversationId: conversationId ?? undefined,
+          cliSource: 'local-travel-planner',
+          requestId,
+        });
+        userMessageId = userMessage.id;
+        const assistantMessage = await createMessage({
+          projectId: project_id,
+          role: 'assistant',
+          messageType: 'chat',
+          content: travelClarification.message,
+          conversationId: conversationId ?? undefined,
+          cliSource: 'local-travel-planner',
+          metadata: {
+            type: 'travel_clarification_required',
+            reason: travelClarification.reason,
+          },
+          requestId,
+        });
+        assistantMessageId = assistantMessage.id;
+        await markUserRequestAsCompleted(requestId).catch(() => {});
+        streamManager.publish(project_id, {
+          type: 'message',
+          data: serializeMessage(userMessage, { requestId }),
+        });
+        streamManager.publish(project_id, {
+          type: 'message',
+          data: serializeMessage(assistantMessage, { requestId }),
+        });
+      } catch (error) {
+        if (process.env.SKIP_DB_SYNC !== '1') {
+          throw error;
+        }
+        console.warn('[API] Local travel clarification completed without database-backed chat messages.');
+      }
+
+      streamManager.publish(project_id, {
+        type: 'status',
+        data: {
+          status: 'travel_clarification_required',
+          message: travelClarification.message,
+          requestId,
+          metadata: {
+            reason: travelClarification.reason,
+          },
+        },
+      });
+
+      return NextResponse.json({
+        success: true,
+        status: 'travel_clarification_required',
+        requestId,
+        userMessageId,
+        assistantMessageId,
+        conversationId: conversationId ?? null,
+        message: travelClarification.message,
+        reason: travelClarification.reason,
+        needsClarification: true,
+      });
+    }
+
+    if (!shouldReplanTravel) {
+      const travelGoal = displayInstruction || finalInstruction;
+      const travelResult = await parseAndPlanTravel({ goal: travelGoal });
+      await writeTravelPlanArtifacts({
+        projectPath,
+        requestId,
+        capabilityId: selectedTravelCapabilityId,
+        instruction: travelGoal,
+        result: travelResult as Record<string, any>,
+      });
+
+      let userMessageId: string | null = null;
+      let assistantMessageId: string | null = null;
+      try {
+        const userMessage = await createMessage({
+          projectId: project_id,
+          role: 'user',
+          messageType: 'chat',
+          content: displayInstruction || finalInstruction,
+          conversationId: conversationId ?? undefined,
+          cliSource: 'local-travel-planner',
+          requestId,
+        });
+        userMessageId = userMessage.id;
+        const assistantMessage = await createMessage({
+          projectId: project_id,
+          role: 'assistant',
+          messageType: 'chat',
+          content: buildTravelAssistantMessage(travelResult as Record<string, any>),
+          conversationId: conversationId ?? undefined,
+          cliSource: 'local-travel-planner',
+          metadata: {
+            type: 'travel_plan_completed',
+            capabilityId: selectedTravelCapabilityId,
+            itineraryPath: 'data_file/final/itinerary-data.json',
+            evidencePath: 'evidence/sources.json',
+            runPlanPath: '.travelpilot/run_plan.json',
+            generationMetrics: travelResult.planning_response.generation_metrics,
+          },
+          requestId,
+        });
+        assistantMessageId = assistantMessage.id;
+        await markUserRequestAsCompleted(requestId).catch(() => {});
+        streamManager.publish(project_id, {
+          type: 'message',
+          data: serializeMessage(userMessage, { requestId }),
+        });
+        streamManager.publish(project_id, {
+          type: 'message',
+          data: serializeMessage(assistantMessage, { requestId }),
+        });
+      } catch (error) {
+        if (process.env.SKIP_DB_SYNC !== '1') {
+          throw error;
+        }
+        console.warn('[API] Local travel plan completed without database-backed chat messages.');
+      }
+
+      streamManager.publish(project_id, {
+        type: 'status',
+        data: {
+          status: 'travel_plan_completed',
+          message: 'Beijing travel itinerary generated from local POI/UGC data.',
+          requestId,
+          metadata: {
+            capabilityId: selectedTravelCapabilityId,
+            itineraryPath: 'data_file/final/itinerary-data.json',
+            proposalCount: travelResult.planning_response.proposals.length,
+          },
+        },
+      });
+
+      return NextResponse.json({
+        success: true,
+        status: 'travel_plan_completed',
+        requestId,
+        userMessageId,
+        assistantMessageId,
+        conversationId: conversationId ?? null,
+        itineraryPath: 'data_file/final/itinerary-data.json',
+        proposalCount: travelResult.planning_response.proposals.length,
+      });
+    }
+
+    if (shouldReplanTravel) {
+      const travelGoal = displayInstruction || finalInstruction;
+      const existingItinerary = existingItineraryForRequest;
+      const previousPlanning = existingItinerary?.planning_response || {};
+      const previousRequest = (previousPlanning.request_snapshot ||
+        existingItinerary?.parsed_request ||
+        {}) as Partial<TravelPlanningRequest>;
+      const selectedProposal = Array.isArray(previousPlanning.proposals)
+        ? previousPlanning.proposals[0]
+        : undefined;
+
+      const planningResponse = existingItinerary
+        ? await replanTravelRoute({
+            previous_request: previousRequest,
+            selected_proposal: selectedProposal,
+            adjustment_text: travelGoal,
+          })
+        : (await parseAndPlanTravel({ goal: travelGoal })).planning_response;
+
+      const travelResult = {
+        parsed_request: planningResponse.request_snapshot,
+        parser_confidence: existingItinerary ? 0.86 : 0.82,
+        parser_notes: existingItinerary
+          ? ['Local replan applied to the previous itinerary.']
+          : ['No previous itinerary was found, so a fresh local travel plan was generated.'],
+        parser_correction_hints: [],
+        planning_response: planningResponse,
+      };
+
+      await writeTravelPlanArtifacts({
+        projectPath,
+        requestId,
+        capabilityId: selectedTravelCapabilityId,
+        instruction: travelGoal,
+        result: travelResult as Record<string, any>,
+      });
+
+      let userMessageId: string | null = null;
+      let assistantMessageId: string | null = null;
+      try {
+        const userMessage = await createMessage({
+          projectId: project_id,
+          role: 'user',
+          messageType: 'chat',
+          content: displayInstruction || finalInstruction,
+          conversationId: conversationId ?? undefined,
+          cliSource: 'local-travel-planner',
+          requestId,
+        });
+        userMessageId = userMessage.id;
+        const assistantMessage = await createMessage({
+          projectId: project_id,
+          role: 'assistant',
+          messageType: 'chat',
+          content: buildTravelAssistantMessage(travelResult as Record<string, any>),
+          conversationId: conversationId ?? undefined,
+          cliSource: 'local-travel-planner',
+          metadata: {
+            type: existingItinerary ? 'travel_replan_completed' : 'travel_plan_completed',
+            capabilityId: selectedTravelCapabilityId,
+            itineraryPath: 'data_file/final/itinerary-data.json',
+            evidencePath: 'evidence/sources.json',
+            runPlanPath: '.travelpilot/run_plan.json',
+            generationMetrics: planningResponse.generation_metrics,
+            replanMetadata: planningResponse.replan_metadata,
+          },
+          requestId,
+        });
+        assistantMessageId = assistantMessage.id;
+        await markUserRequestAsCompleted(requestId).catch(() => {});
+        streamManager.publish(project_id, {
+          type: 'message',
+          data: serializeMessage(userMessage, { requestId }),
+        });
+        streamManager.publish(project_id, {
+          type: 'message',
+          data: serializeMessage(assistantMessage, { requestId }),
+        });
+      } catch (error) {
+        if (process.env.SKIP_DB_SYNC !== '1') {
+          throw error;
+        }
+        console.warn('[API] Local travel replan completed without database-backed chat messages.');
+      }
+
+      const status = existingItinerary ? 'travel_replan_completed' : 'travel_plan_completed';
+      streamManager.publish(project_id, {
+        type: 'status',
+        data: {
+          status,
+          message: existingItinerary
+            ? 'Beijing travel itinerary replanned from local POI/UGC data.'
+            : 'Beijing travel itinerary generated from local POI/UGC data.',
+          requestId,
+          metadata: {
+            capabilityId: selectedTravelCapabilityId,
+            itineraryPath: 'data_file/final/itinerary-data.json',
+            proposalCount: planningResponse.proposals.length,
+          },
+        },
+      });
+
+      return NextResponse.json({
+        success: true,
+        status,
+        requestId,
+        userMessageId,
+        assistantMessageId,
+        conversationId: conversationId ?? null,
+        itineraryPath: 'data_file/final/itinerary-data.json',
+        proposalCount: planningResponse.proposals.length,
+      });
+    }
+
     await startQuantGenerationRun({
       projectPath,
       projectId: project_id,
@@ -905,11 +1394,6 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       ? `${clarificationContinuation.resolvedInstruction}${imageAttachmentInstruction}`
       : finalInstruction;
     const effectiveDisplayInstruction = clarificationContinuation?.displayInstruction ?? displayInstruction;
-
-    const isInitialPrompt =
-      body.isInitialPrompt === true ||
-      legacyBody['is_initial_prompt'] === true ||
-      legacyBody['is_initial_prompt'] === 'true';
 
     const metadata =
       processedImages.length > 0 || clarificationContinuation

@@ -1,7 +1,7 @@
 {
-  "name": "quantpilot",
+  "name": "beijing-travel-agent",
   "version": "2.0.0",
-  "description": "Quant-focused AI workflow builder powered by Claude Code compatible runtimes",
+  "description": "Beijing travel route planning AI workbench powered by local POI and UGC data",
   "private": true,
   "main": "index.js",
   "scripts": {

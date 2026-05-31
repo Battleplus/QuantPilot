@@ -2572,13 +2572,14 @@ function isStrategyCapability(capabilityId?: string | null): capabilityId is Qua
 }
 
 function toWorkspaceRef(project: Project): StrategyWorkspaceRef {
+  const capabilityId = isStrategyCapability(project.quantCapabilityId) ? project.quantCapabilityId : null;
   return {
     id: project.id,
     name: project.name,
     status: project.status ?? null,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt ?? null,
-    capabilityId: project.quantCapabilityId ?? null,
+    capabilityId,
     initialPrompt: project.initialPrompt ?? null,
   };
 }
