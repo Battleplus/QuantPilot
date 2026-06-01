@@ -77,7 +77,7 @@ export async function getTravelCapabilityCenterData(): Promise<TravelCapabilityC
       name: '北京 POI 本地数据集',
       category: 'poi-data',
       status: 'available',
-      description: '来自 repo/data/processed 的文化、餐饮、娱乐 POI 与规划实体。',
+      description: '来自仓库内 travel-data/processed 的文化、餐饮、娱乐 POI 与规划实体。',
       endpoints: ['/api/v1/travel/pois', '/api/v1/travel/options'],
       cacheTtlSeconds: null,
       limitations: ['本地静态数据，不代表实时营业或实时导航。'],

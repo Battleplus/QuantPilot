@@ -1,6 +1,6 @@
 ---
 name: travel-poi-retrieval
-description: Use this skill to retrieve Beijing POIs from local repo/data/processed datasets through the Travel API.
+description: Use this skill to retrieve Beijing POIs from local travel-data/processed datasets through the Travel API.
 ---
 
 # Travel POI Retrieval

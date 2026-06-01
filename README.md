@@ -4,6 +4,24 @@
 
 本项目默认使用本地静态数据，不接入实时排队、实时地图导航或实时营业状态；距离、交通时间和排队风险均应作为估算或历史评论信号展示。
 
+## 内置北京数据集
+
+仓库已内置最小可运行北京 POI/UGC 数据集，路径为 `travel-data/processed`。默认情况下不需要额外下载 `repo` 目录即可启动路线规划接口。
+
+内置数据文件：
+
+- `beijing_culture_pois.json`
+- `beijing_mixed_category_pois.json`
+- `beijing_planner_entities.json`
+- `beijing_poi_feature_aggregates.json`
+- `beijing_review_records.json`
+
+如需替换为自己的数据集，可设置环境变量：
+
+```env
+TRAVELPILOT_DATA_ROOT="/absolute/path/to/processed"
+```
+
 ## 核心能力
 
 - **AI 工作台**：首页任务入口、项目聊天、生成过程展示、工作空间预览和任务记录。

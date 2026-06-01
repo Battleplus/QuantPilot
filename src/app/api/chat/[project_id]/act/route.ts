@@ -273,7 +273,7 @@ async function writeTravelPlanArtifacts(params: {
   const planning = params.result.planning_response || {};
   const dataQuality = {
     generatedAt: now,
-    dataSource: '../repo/data/processed',
+    dataSource: 'travel-data/processed',
     realtimeData: false,
     limitations: [
       'No realtime map, realtime queue, or external review API is used.',
@@ -285,7 +285,7 @@ async function writeTravelPlanArtifacts(params: {
 
   const sources = {
     generatedAt: now,
-    dataSource: '../repo/data/processed',
+    dataSource: 'travel-data/processed',
     evidence: planning.evidence || params.result.evidence || [],
     dataFiles: [
       'beijing_planner_entities.json',

@@ -80,7 +80,7 @@ interface TravelData {
   reviewRecordsById: Map<string, ReviewRecord>;
 }
 
-const DEFAULT_DATA_ROOT = path.resolve(process.cwd(), '..', 'repo', 'data', 'processed');
+const DEFAULT_DATA_ROOT = path.resolve(process.cwd(), 'travel-data', 'processed');
 const DATA_ROOT = process.env.TRAVELPILOT_DATA_ROOT || DEFAULT_DATA_ROOT;
 
 let dataCache: Promise<TravelData> | null = null;

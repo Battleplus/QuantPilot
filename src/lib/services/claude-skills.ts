@@ -262,7 +262,7 @@ export function buildQuantPilotSystemPrompt(): string {
 - If the prompt includes "承接上一轮澄清", "原始问题", and "用户补充", merge the original question and the clarification response into one complete task before planning. If the merged task is clear, continue with planned data fetching and dashboard generation; if not, ask only the remaining clarification questions
 - For Beijing POI, dining, culture, UGC, or route tasks, use the local Travel API: /api/v1/travel/options, /api/v1/travel/parse-and-plan, /api/v1/travel/plan, /api/v1/travel/replan, and /api/v1/travel/evidence/{poi_id}
 - Do not run full-universe data coverage scans by default in interactive chat; reserve /api/v1/research/data-coverage for explicit data quality audits
-- Treat repo/data/processed Beijing POI and UGC files as the source of truth. Do not call external map, queue, Dianping/Meituan, or navigation endpoints unless explicitly requested
+- Treat travel-data/processed Beijing POI and UGC files as the source of truth. Do not call external map, queue, Dianping/Meituan, or navigation endpoints unless explicitly requested
 - Clearly state that queue risk and travel time are static/local estimates, not real-time facts
 - For Chinese query parameters in local HTTP requests, use curl -G --data-urlencode. Do not concatenate raw Chinese text into URLs
 - After fetching POI/UGC/route data, write evidence/sources.json plus evidence/data_quality.json before visualization
